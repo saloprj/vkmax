@@ -43,6 +43,7 @@ class MaxClient:
         self._pending = {}
         self._video_pending = {}
         self._file_pending = {}
+        self._background_tasks: set = set()
 
     # --- WebSocket connection management ---
 
@@ -65,6 +66,10 @@ class MaxClient:
     async def disconnect(self):
         await self._stop_keepalive_task()
         self._recv_task.cancel()
+        try:
+            await self._recv_task
+        except asyncio.CancelledError:
+            pass
         await self._connection.close()
         self._connection = None
         if self._http_pool:
@@ -137,7 +142,9 @@ class MaxClient:
                     raise err
                 if self._reconnect_callback:
                     _logger.info('reconnecting')
-                    asyncio.create_task(self._reconnect_callback())
+                    _task = asyncio.create_task(self._reconnect_callback())
+                    self._background_tasks.add(_task)
+                    _task.add_done_callback(self._background_tasks.discard)
                 return
 
             except websockets.exceptions.ConnectionClosedOK:
@@ -168,7 +175,9 @@ class MaxClient:
                     future.set_result(None)
             
             if self._incoming_event_callback:
-                asyncio.create_task(self._incoming_event_callback(self, packet))
+                _task = asyncio.create_task(self._incoming_event_callback(self, packet))
+                self._background_tasks.add(_task)
+                _task.add_done_callback(self._background_tasks.discard)
 
     # --- Keepalive system
 
