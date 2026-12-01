@@ -105,12 +105,20 @@ class MaxClient:
 
     @ensure_connected
     async def disconnect(self):
-        await self._stop_keepalive_task()
-        self._recv_task.cancel()
-        try:
-            await self._recv_task
-        except asyncio.CancelledError:
-            pass
+        # A client that never logged in has no keepalive task: stopping it
+        # used to raise here, before the socket was closed, so every failed
+        # login left its connection and receive task behind.
+        if self._keepalive_task:
+            await self._stop_keepalive_task()
+        if self._recv_task:
+            self._recv_task.cancel()
+            try:
+                await self._recv_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                # The loop's own failure is already on the pending futures.
+                pass
         await self._connection.close()
         self._connection = None
         if self._http_pool:

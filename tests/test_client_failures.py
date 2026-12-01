@@ -158,3 +158,19 @@ def test_an_encode_error_leaves_no_orphan():
         assert not c._pending
         c._recv_task.cancel()
     run(go())
+
+
+def test_disconnect_without_login_closes_the_socket():
+    async def go():
+        conn = FakeConn()
+        closed = []
+
+        async def close():
+            closed.append(True)
+
+        conn.close = close
+        c = _client(conn)
+        await c.disconnect()  # no keepalive was ever started
+        assert closed == [True]
+        assert c._connection is None
+    run(go())
