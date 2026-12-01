@@ -1,6 +1,5 @@
 import asyncio
 import itertools
-from collections import OrderedDict
 import logging
 import uuid
 from typing import Any, Callable, Optional
@@ -47,9 +46,7 @@ class MaxConnectionClosed(Exception):
 
 
 class MaxRequestTimeout(TimeoutError):
-    """No reply to a request within its timeout. The frame had been sent."""
-
-    frame_sent = True
+    """No reply to a request within its timeout (or the write did not finish)."""
 
 
 def ensure_connected(method: Callable):
@@ -89,7 +86,6 @@ class MaxClient:
         # Set when the receive loop ends; a request made after that fails at
         # once instead of waiting on a loop that is no longer there.
         self._closed_info: Optional[tuple] = None
-        self._timed_out: "OrderedDict[int, int]" = OrderedDict()
         self._last_close: Optional[BaseException] = None
 
     # --- WebSocket connection management ---
@@ -99,7 +95,6 @@ class MaxClient:
             raise Exception("Already connected")
 
         self._closed_info = None
-        self._timed_out.clear()
         self._last_close = None
         _logger.info(f'Connecting to {WS_HOST}...')
         self._connection = await websockets.connect(
@@ -155,13 +150,23 @@ class MaxClient:
         # folded value is what a pending future must be keyed on.
         wire_seq = fold_seq(seq)
 
-        future = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        future = loop.create_future()
         self._pending[wire_seq] = future
+        # False until the write has returned; every exception that leaves
+        # after that point says the frame may have reached MAX.
+        frame_sent = False
         try:
             frame = encode_packet(cmd=0, seq=seq, opcode=opcode, payload=payload)
             _logger.info(f'-> REQUEST: opcode={opcode} seq={wire_seq} size={len(frame)}')
             try:
-                await self._connection.send(frame)
+                # The write is under the same bound as the wait for the reply.
+                await asyncio.wait_for(self._connection.send(frame), timeout)
+            except asyncio.TimeoutError:
+                raise MaxRequestTimeout(
+                    f'write of opcode {opcode} (seq {wire_seq}) did not finish in {timeout}s'
+                ) from None
             except websockets.exceptions.ConnectionClosed:
                 _logger.warning('got ws disconnect in invoke_method')
                 # Let go of this attempt's entry before the retry registers
@@ -175,14 +180,11 @@ class MaxClient:
                         await self.invoke_method(opcode, payload, retries - 1, timeout)
                 return
 
+            frame_sent = True
+            remaining = None if deadline is None else max(0.0, deadline - loop.time())
             try:
-                response = await asyncio.wait_for(future, timeout)
+                response = await asyncio.wait_for(future, remaining)
             except asyncio.TimeoutError:
-                # The reply may still arrive; remember whose it was so it is
-                # dropped by seq instead of being handed to the event callback.
-                self._timed_out[wire_seq] = opcode
-                while len(self._timed_out) > 256:
-                    self._timed_out.popitem(last=False)
                 raise MaxRequestTimeout(
                     f'no reply to opcode {opcode} (seq {wire_seq}) in {timeout}s'
                 ) from None
@@ -190,6 +192,9 @@ class MaxClient:
                 f'<- RESPONSE: opcode={response.get("opcode")} seq={response.get("seq")}'
             )
             return response
+        except Exception as err:
+            err.frame_sent = frame_sent
+            raise
         finally:
             # Whatever happened (encode error, timeout, cancellation), this
             # entry must not outlive the call.
@@ -300,14 +305,9 @@ class MaxClient:
                     future.set_result(packet)
                 continue
 
-            if packet.get("cmd") != 0 and seq in self._timed_out:
-                # The reply to a request that already timed out: nobody waits
-                # for it, and it is not an event for the callback.
-                self._timed_out.pop(seq, None)
-                _logger.info(
-                    f'dropping a late reply: opcode={packet.get("opcode")} seq={seq}'
-                )
-                continue
+            # No request is waiting for this seq: a server push, or the reply
+            # to a request that already timed out. Opcode and seq only.
+            _logger.debug(f'unsolicited frame: opcode={packet.get("opcode")} seq={seq}')
 
             if packet.get("opcode") == 136:
                 payload = packet.get("payload") or {}
@@ -338,24 +338,30 @@ class MaxClient:
     @ensure_connected
     async def _keepalive_loop(self):
         _logger.info(f'keepalive task started')
+        misses = 0
         try:
             while True:
-                await self._send_keepalive_packet()
+                try:
+                    await self._send_keepalive_packet()
+                    misses = 0
+                except Exception as err:
+                    # Any failure is a miss (a corrupt reply included). One
+                    # miss can be a slow reply behind a big fetch; two in a
+                    # row is a half-open socket: close it, so the receive
+                    # loop ends and whoever owns the session reconnects.
+                    misses += 1
+                    _logger.warning(f'keepalive missed ({type(err).__name__}), {misses} in a row')
+                    if misses >= 2:
+                        conn = self._connection
+                        if conn is not None:
+                            try:
+                                await conn.close()
+                            except Exception:
+                                pass
+                        return
                 await asyncio.sleep(30)
         except asyncio.CancelledError:
             _logger.info('keepalive task stopped')
-            return
-        except (MaxConnectionClosed, MaxRequestTimeout) as err:
-            # A keepalive nobody answers is a half-open socket: close it, so
-            # the receive loop ends and whoever owns the session reconnects,
-            # instead of every later request waiting out its own timeout.
-            _logger.warning(f'keepalive failed ({type(err).__name__}); closing the connection')
-            conn = self._connection
-            if conn is not None:
-                try:
-                    await conn.close()
-                except Exception:
-                    pass
             return
 
     @ensure_connected

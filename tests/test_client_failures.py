@@ -176,7 +176,7 @@ def test_disconnect_without_login_closes_the_socket():
     run(go())
 
 
-def test_a_late_reply_is_dropped_by_seq_and_not_logged(caplog):
+def test_a_reply_with_no_waiter_goes_to_the_event_callback_without_logging_its_payload(caplog):
     async def go():
         conn = FakeConn()
         c = _client(conn)
@@ -188,15 +188,55 @@ def test_a_late_reply_is_dropped_by_seq_and_not_logged(caplog):
         c.set_packet_callback(cb)
         with pytest.raises(MaxRequestTimeout):
             await c.invoke_method(19, {}, timeout=0.05)
-        seq = 1
-        conn.q.put_nowait(encode_packet(1, seq, 19, {"token": "LATE-SECRET"}))
+        conn.q.put_nowait(encode_packet(1, 1, 19, {"token": "LATE-SECRET"}))
         await asyncio.sleep(0.1)
-        assert seen == []
+        assert len(seen) == 1  # nothing is swallowed by seq
         c._recv_task.cancel()
     with caplog.at_level(logging.DEBUG):
         run(go())
     text = "\n".join(r.getMessage() for r in caplog.records)
-    assert "late reply" in text and "opcode=19" in text and "LATE-SECRET" not in text
+    assert "unsolicited frame: opcode=19 seq=1" in text and "LATE-SECRET" not in text
+
+
+def test_every_failure_after_the_write_says_the_frame_was_sent():
+    async def go():
+        conn = FakeConn()
+        c = _client(conn)
+        req = asyncio.create_task(c.invoke_method(64, {}, timeout=5))
+        await asyncio.sleep(0.05)
+        seq = next(iter(c._pending))
+        bad = struct.pack(">BBhhBBBB", 10, 1, seq, 64, 0, 0, 0, 3) + b"\xc1\xc1\xc1"
+        conn.q.put_nowait(bad)
+        with pytest.raises(ProtocolError) as e:
+            await req
+        assert e.value.frame_sent is True
+        c._recv_task.cancel()
+    run(go())
+
+
+def test_a_blocked_write_is_bounded_and_not_marked_sent():
+    class Blocked(FakeConn):
+        async def send(self, data):
+            await asyncio.sleep(3600)
+
+    async def go():
+        c = _client(Blocked())
+        with pytest.raises(MaxRequestTimeout) as e:
+            await asyncio.wait_for(c.invoke_method(64, {}, timeout=0.1), 2)
+        assert e.value.frame_sent is False
+        assert not c._pending
+        c._recv_task.cancel()
+    run(go())
+
+
+def test_an_encode_error_is_not_marked_sent():
+    async def go():
+        c = _client(FakeConn())
+        with pytest.raises(Exception) as e:
+            await c.invoke_method(19, {"bad": object()}, timeout=1)
+        assert e.value.frame_sent is False
+        c._recv_task.cancel()
+    run(go())
 
 
 def test_each_failure_is_a_fresh_exception_with_frame_sent_marked():
@@ -263,7 +303,8 @@ def test_login_does_not_log_the_phone(caplog):
     assert "79990001122" not in "\n".join(r.getMessage() for r in caplog.records)
 
 
-def test_a_keepalive_that_times_out_closes_the_socket(monkeypatch):
+def _keepalive_run(results):
+    """Run the keepalive loop with the scripted outcomes of each ping."""
     async def go():
         conn = FakeConn()
         closed = []
@@ -274,11 +315,50 @@ def test_a_keepalive_that_times_out_closes_the_socket(monkeypatch):
         conn.close = close
         c = MaxClient()
         c._connection = conn
+        import itertools
+        script = itertools.chain(results, itertools.repeat(None))
 
-        async def boom(*a, **k):
-            raise MaxRequestTimeout("keepalive")
+        async def ping(*a, **k):
+            r = next(script)
+            if isinstance(r, BaseException):
+                raise r
 
-        c._send_keepalive_packet = boom
-        await c._keepalive_loop()
-        assert closed == [1]
-    run(go())
+        c._send_keepalive_packet = ping
+        real_sleep = asyncio.sleep
+
+        async def fast(_):
+            await real_sleep(0)
+
+        import vkmax.client as mod
+        orig = mod.asyncio.sleep
+        mod.asyncio.sleep = fast
+        try:
+            task = asyncio.create_task(c._keepalive_loop())
+            await real_sleep(0.1)
+            done = task.done()
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        finally:
+            mod.asyncio.sleep = orig
+        return closed, done
+    return run(go())
+
+
+def test_one_missed_keepalive_does_not_close_the_socket():
+    closed, _ = _keepalive_run([MaxRequestTimeout("x"), None, None, None])
+    assert closed == []
+
+
+def test_two_missed_keepalives_in_a_row_close_it_and_end_the_task():
+    closed, done = _keepalive_run([MaxRequestTimeout("x"), MaxRequestTimeout("x")])
+    assert closed == [1] and done
+
+
+def test_a_corrupt_keepalive_reply_counts_as_a_miss_and_does_not_kill_the_task():
+    closed, done = _keepalive_run([ProtocolError("bad"), None, None])
+    assert closed == [] and not done
+    closed, done = _keepalive_run([ProtocolError("bad"), ProtocolError("bad")])
+    assert closed == [1] and done
