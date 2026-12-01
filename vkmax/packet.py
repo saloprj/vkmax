@@ -37,6 +37,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
+import base64
 import logging
 import math
 import struct
@@ -89,6 +90,31 @@ def fold_seq(seq: int) -> int:
     key on this, not on its own counter.
     """
     return ((seq + 0x8000) & 0xFFFF) - 0x8000
+
+
+def _jsonable(value: Any) -> Any:
+    """The decoded payload with msgpack `bin` values as base64 strings.
+
+    msgpack has a binary type and MAX uses it — an image attachment carries a
+    `previewData` thumbnail, so a chat page comes back with raw `bytes` inside
+    it. JSON has no such type, so over the old JSON protocol the server could
+    only ever have sent those fields as base64 text, and that is the shape
+    every caller was written against: the payload is stored and forwarded as
+    JSON. Left as `bytes` it raises `Object of type bytes is not JSON
+    serializable` and takes the WHOLE page down with it — on stage every thread
+    whose history held one image synced as an empty conversation, while its
+    neighbours from the same minute were fine (thread 5380968, 2026-12-01).
+
+    So this is not a convenience: it restores the contract the JSON dialect
+    had. Keys are converted too, because a `bin` map key is just as unserializable.
+    """
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(value).decode("ascii")
+    if isinstance(value, dict):
+        return {_jsonable(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return value
 
 
 def _ext_hook(code: int, data: bytes) -> Any:
@@ -180,8 +206,8 @@ def decode_packet(frame: bytes) -> dict[str, Any]:
             ) from e
 
     try:
-        packet["payload"] = msgpack.unpackb(
-            body, ext_hook=_ext_hook, strict_map_key=False, raw=False
+        packet["payload"] = _jsonable(
+            msgpack.unpackb(body, ext_hook=_ext_hook, strict_map_key=False, raw=False)
         )
     except Exception as e:
         raise ProtocolError(f"could not decode msgpack payload: {e}") from e
