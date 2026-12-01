@@ -1,2 +1,4 @@
 aiohttp
 websockets
+msgpack
+lz4

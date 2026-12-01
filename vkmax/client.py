@@ -1,6 +1,5 @@
 import asyncio
 import itertools
-import json
 import logging
 import uuid
 from typing import Any, Callable, Optional
@@ -11,7 +10,11 @@ from websockets.asyncio.client import ClientConnection
 
 from functools import wraps
 
-WS_HOST = "wss://ws-api.oneme.ru/websocket"
+from .packet import ProtocolError, encode_packet, decode_packet, fold_seq
+
+WS_HOST = "wss://api.oneme.ru/websocket"
+# The protocol version now travels in the binary header (packet.PROTO_VERSION);
+# this was the `ver` field of the old JSON document and is no longer sent.
 RPC_VERSION = 11
 APP_VERSION = "26.2.2"
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
@@ -79,24 +82,23 @@ class MaxClient:
     @ensure_connected
     async def invoke_method(self, opcode: int, payload: dict[str, Any], retries: int = 2):
         seq = next(self._seq)
+        # A reply carries the int16 the frame carried, not our counter, so the
+        # folded value is what a pending future must be keyed on.
+        wire_seq = fold_seq(seq)
 
-        request = {
-            "ver": RPC_VERSION,
-            "cmd": 0,
-            "seq": seq,
-            "opcode": opcode,
-            "payload": payload
-        }
-        _logger.info(f'-> REQUEST: {request}')
+        _logger.info(f'-> REQUEST: opcode={opcode} seq={wire_seq} payload={payload}')
 
         future = asyncio.get_event_loop().create_future()
-        self._pending[seq] = future
+        self._pending[wire_seq] = future
 
         try:
             await self._connection.send(
-                json.dumps(request)
+                encode_packet(cmd=0, seq=seq, opcode=opcode, payload=payload)
             )
         except websockets.exceptions.ConnectionClosed:
+            # Without this the future is orphaned in _pending on every dropped
+            # send, and the retry below registers a second one under a new seq.
+            self._pending.pop(wire_seq, None)
             _logger.warning('got ws disconnect in invoke_method')
             if self._reconnect_callback:
                 _logger.info('reconnecting')
@@ -130,7 +132,12 @@ class MaxClient:
         while True:
             try:
                 packet = await self._connection.recv()
-                packet = json.loads(packet)
+                if isinstance(packet, str):
+                    # MAX stopped answering the JSON dialect in November 2026;
+                    # a TEXT frame now means something we do not understand.
+                    _logger.warning('ignoring a TEXT frame: MAX speaks binary')
+                    continue
+                packet = decode_packet(packet)
 
             except asyncio.CancelledError:
                 _logger.info('receiver cancelled')
@@ -152,8 +159,8 @@ class MaxClient:
                 _logger.warning('connection closed')
                 return
 
-            except json.JSONDecodeError:
-                _logger.warning('could not decode packet')
+            except ProtocolError as err:
+                _logger.warning(f'could not decode packet: {err}')
                 continue
 
             seq = packet["seq"]
