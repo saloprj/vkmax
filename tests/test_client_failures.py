@@ -174,3 +174,111 @@ def test_disconnect_without_login_closes_the_socket():
         assert closed == [True]
         assert c._connection is None
     run(go())
+
+
+def test_a_late_reply_is_dropped_by_seq_and_not_logged(caplog):
+    async def go():
+        conn = FakeConn()
+        c = _client(conn)
+        seen = []
+
+        async def cb(client, packet):
+            seen.append(packet)
+
+        c.set_packet_callback(cb)
+        with pytest.raises(MaxRequestTimeout):
+            await c.invoke_method(19, {}, timeout=0.05)
+        seq = 1
+        conn.q.put_nowait(encode_packet(1, seq, 19, {"token": "LATE-SECRET"}))
+        await asyncio.sleep(0.1)
+        assert seen == []
+        c._recv_task.cancel()
+    with caplog.at_level(logging.DEBUG):
+        run(go())
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "late reply" in text and "opcode=19" in text and "LATE-SECRET" not in text
+
+
+def test_each_failure_is_a_fresh_exception_with_frame_sent_marked():
+    async def go():
+        conn = FakeConn()
+        c = _client(conn)
+        a = asyncio.create_task(c.invoke_method(19, {}, timeout=5))
+        b = asyncio.create_task(c.invoke_method(20, {}, timeout=5))
+        await asyncio.sleep(0.05)
+        conn.q.put_nowait(websockets.exceptions.ConnectionClosedOK(Close(1000, ""), None))
+        ea = await asyncio.gather(a, return_exceptions=True)
+        eb = await asyncio.gather(b, return_exceptions=True)
+        assert ea[0] is not eb[0]
+        assert ea[0].frame_sent is True
+        with pytest.raises(MaxConnectionClosed) as e1:
+            await c.invoke_method(1, {})
+        with pytest.raises(MaxConnectionClosed) as e2:
+            await c.invoke_method(1, {})
+        assert e1.value is not e2.value and e1.value.frame_sent is False
+        with pytest.raises(MaxRequestTimeout) as t:
+            c2 = _client(FakeConn())
+            await c2.invoke_method(19, {}, timeout=0.05)
+        assert t.value.frame_sent is True
+    run(go())
+
+
+def test_login_passes_the_callers_timeout_to_both_requests():
+    async def go():
+        c = MaxClient()
+        c._connection = FakeConn()
+        seen = []
+
+        async def fake(opcode, payload, retries=2, timeout=30.0):
+            seen.append((opcode, timeout))
+            return {"payload": {"profile": {}}, "opcode": opcode, "seq": 1}
+
+        c.invoke_method = fake
+
+        async def noop():
+            return None
+
+        c._start_keepalive_task = noop
+        await c.login_by_token("TOK", "dev", timeout=None)
+        assert seen == [(6, None), (19, None)]
+    run(go())
+
+
+def test_login_does_not_log_the_phone(caplog):
+    async def go():
+        c = MaxClient()
+        c._connection = FakeConn()
+
+        async def fake(opcode, payload, retries=2, timeout=30.0):
+            return {"payload": {"profile": {"contact": {"phone": "+79990001122"}}}}
+
+        async def noop():
+            return None
+
+        c.invoke_method = fake
+        c._start_keepalive_task = noop
+        await c.login_by_token("TOK", "dev")
+    with caplog.at_level(logging.DEBUG):
+        run(go())
+    assert "79990001122" not in "\n".join(r.getMessage() for r in caplog.records)
+
+
+def test_a_keepalive_that_times_out_closes_the_socket(monkeypatch):
+    async def go():
+        conn = FakeConn()
+        closed = []
+
+        async def close():
+            closed.append(1)
+
+        conn.close = close
+        c = MaxClient()
+        c._connection = conn
+
+        async def boom(*a, **k):
+            raise MaxRequestTimeout("keepalive")
+
+        c._send_keepalive_packet = boom
+        await c._keepalive_loop()
+        assert closed == [1]
+    run(go())
