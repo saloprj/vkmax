@@ -21,6 +21,29 @@ USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Ge
 
 _logger = logging.getLogger(__name__)
 
+# How long a request waits for its reply before it fails. A server that
+# accepts the socket and then never answers (or a refusal that arrives as a
+# close) must not leave the caller waiting for ever.
+DEFAULT_REQUEST_TIMEOUT = 30.0
+
+
+class MaxConnectionClosed(Exception):
+    """The socket ended while a request was waiting for its reply.
+
+    `code` and `reason` are the WebSocket close frame's, or None when the
+    socket went away without one.
+    """
+
+    def __init__(self, message: str, code: Optional[int] = None,
+                 reason: Optional[str] = None):
+        super().__init__(message)
+        self.code = code
+        self.reason = reason
+
+
+class MaxRequestTimeout(TimeoutError):
+    """No reply to a request within its timeout."""
+
 
 def ensure_connected(method: Callable):
     @wraps(method)
@@ -30,6 +53,15 @@ def ensure_connected(method: Callable):
         return method(self, *args, **kwargs)
 
     return wrapper
+
+
+def _raise_on_error(response: Optional[dict]) -> None:
+    """A reply with no payload, or one that carries an error, is a failure."""
+    payload = (response or {}).get("payload")
+    if payload is None:
+        raise ProtocolError("MAX replied with no payload")
+    if "error" in payload:
+        raise Exception(payload["error"])
 
 
 class MaxClient:
@@ -47,6 +79,10 @@ class MaxClient:
         self._video_pending = {}
         self._file_pending = {}
         self._background_tasks: set = set()
+        # Set when the receive loop ends; a request made after that fails at
+        # once instead of waiting on a loop that is no longer there.
+        self._closed_exc: Optional[BaseException] = None
+        self._last_close: Optional[BaseException] = None
 
     # --- WebSocket connection management ---
 
@@ -54,6 +90,8 @@ class MaxClient:
         if self._connection:
             raise Exception("Already connected")
 
+        self._closed_exc = None
+        self._last_close = None
         _logger.info(f'Connecting to {WS_HOST}...')
         self._connection = await websockets.connect(
             WS_HOST,
@@ -80,38 +118,58 @@ class MaxClient:
             self._http_pool = None
 
     @ensure_connected
-    async def invoke_method(self, opcode: int, payload: dict[str, Any], retries: int = 2):
+    async def invoke_method(self, opcode: int, payload: dict[str, Any],
+                            retries: int = 2,
+                            timeout: Optional[float] = DEFAULT_REQUEST_TIMEOUT):
+        """Send a request and wait for its reply.
+
+        Raises MaxConnectionClosed when the socket ends first and
+        MaxRequestTimeout after `timeout` seconds (None waits for ever). The
+        request payload is never logged: opcode 19 carries the login token.
+        """
+        if self._closed_exc is not None:
+            raise self._closed_exc
+
         seq = next(self._seq)
         # A reply carries the int16 the frame carried, not our counter, so the
         # folded value is what a pending future must be keyed on.
         wire_seq = fold_seq(seq)
 
-        _logger.info(f'-> REQUEST: opcode={opcode} seq={wire_seq} payload={payload}')
-
-        future = asyncio.get_event_loop().create_future()
+        future = asyncio.get_running_loop().create_future()
         self._pending[wire_seq] = future
-
         try:
-            await self._connection.send(
-                encode_packet(cmd=0, seq=seq, opcode=opcode, payload=payload)
+            frame = encode_packet(cmd=0, seq=seq, opcode=opcode, payload=payload)
+            _logger.info(f'-> REQUEST: opcode={opcode} seq={wire_seq} size={len(frame)}')
+            try:
+                await self._connection.send(frame)
+            except websockets.exceptions.ConnectionClosed:
+                _logger.warning('got ws disconnect in invoke_method')
+                # Let go of this attempt's entry before the retry registers
+                # its own under a new seq.
+                self._pending.pop(wire_seq, None)
+                if self._reconnect_callback:
+                    _logger.info('reconnecting')
+                    await self._reconnect_callback()
+                    if retries > 0:
+                        _logger.info('retrying invoke_method after reconnect')
+                        await self.invoke_method(opcode, payload, retries - 1, timeout)
+                return
+
+            try:
+                response = await asyncio.wait_for(future, timeout)
+            except asyncio.TimeoutError:
+                raise MaxRequestTimeout(
+                    f'no reply to opcode {opcode} (seq {wire_seq}) in {timeout}s'
+                ) from None
+            _logger.info(
+                f'<- RESPONSE: opcode={response.get("opcode")} seq={response.get("seq")}'
             )
-        except websockets.exceptions.ConnectionClosed:
-            # Without this the future is orphaned in _pending on every dropped
-            # send, and the retry below registers a second one under a new seq.
-            self._pending.pop(wire_seq, None)
-            _logger.warning('got ws disconnect in invoke_method')
-            if self._reconnect_callback:
-                _logger.info('reconnecting')
-                await self._reconnect_callback()
-                if retries > 0:
-                    _logger.info('retrying invoke_method after reconnect')
-                    await self.invoke_method(opcode, payload, retries - 1)
-            return
-
-        response = await future
-        _logger.info(f'<- RESPONSE: {response}')
-
-        return response
+            return response
+        finally:
+            # Whatever happened (encode error, timeout, cancellation), this
+            # entry must not outlive the call.
+            if self._pending.get(wire_seq) is future:
+                del self._pending[wire_seq]
 
     async def set_callback(self, function):
         import warnings
@@ -128,25 +186,69 @@ class MaxClient:
             raise TypeError('callback must be async')
         self._reconnect_callback = function
 
+    def _fail_pending(self, exc: BaseException) -> None:
+        """Fail every request still waiting, so no caller hangs on a dead loop."""
+        for table in (self._pending, self._video_pending, self._file_pending):
+            for future in list(table.values()):
+                if not future.done():
+                    future.set_exception(exc)
+            table.clear()
+
     async def _recv_loop(self):
+        end_exc: BaseException = MaxConnectionClosed(
+            'MAX connection ended before the reply arrived'
+        )
+        try:
+            await self._recv_frames()
+        except asyncio.CancelledError:
+            end_exc = MaxConnectionClosed('receive loop cancelled')
+            raise
+        except BaseException as err:
+            rcvd = getattr(err, 'rcvd', None)
+            code = getattr(rcvd, 'code', None)
+            reason = getattr(rcvd, 'reason', None) or None
+            end_exc = MaxConnectionClosed(
+                f'receive loop failed: {type(err).__name__} (code={code})',
+                code, reason,
+            )
+            raise
+        else:
+            conn = self._connection
+            rcvd = getattr(self._last_close, 'rcvd', None)
+            code = getattr(rcvd, 'code', None) or getattr(conn, 'close_code', None)
+            reason = getattr(rcvd, 'reason', None) or getattr(conn, 'close_reason', None)
+            end_exc = MaxConnectionClosed(
+                f'MAX closed the connection (code={code})', code, reason
+            )
+        finally:
+            self._closed_exc = end_exc
+            self._fail_pending(end_exc)
+
+    async def _recv_frames(self):
         while True:
             try:
-                packet = await self._connection.recv()
-                if isinstance(packet, str):
+                frame = await self._connection.recv()
+                if isinstance(frame, str):
                     # MAX stopped answering the JSON dialect in November 2026;
                     # a TEXT frame now means something we do not understand.
-                    _logger.warning('ignoring a TEXT frame: MAX speaks binary')
+                    # Length only: it could be anything, including a token.
+                    _logger.warning(
+                        f'ignoring a TEXT frame of {len(frame)} characters: MAX speaks binary'
+                    )
                     continue
-                packet = decode_packet(packet)
+                packet = decode_packet(frame)
 
             except asyncio.CancelledError:
                 _logger.info('receiver cancelled')
-                return
+                raise
 
             except websockets.exceptions.ConnectionClosedError as err:
+                self._last_close = err
                 _logger.warning('got ws disconnect in receiver')
                 if not self._is_logged_in:
-                    raise err
+                    # Nobody to reconnect for; the waiting requests are failed
+                    # with the close code when this loop ends.
+                    return
                 if self._reconnect_callback:
                     _logger.info('reconnecting')
                     _task = asyncio.create_task(self._reconnect_callback())
@@ -154,23 +256,31 @@ class MaxClient:
                     _task.add_done_callback(self._background_tasks.discard)
                 return
 
-            except websockets.exceptions.ConnectionClosedOK:
+            except websockets.exceptions.ConnectionClosedOK as err:
+                self._last_close = err
                 # this probably means that user logged out
                 _logger.warning('connection closed')
                 return
 
             except ProtocolError as err:
                 _logger.warning(f'could not decode packet: {err}')
+                # The header was readable, so we know whose reply this was:
+                # fail that request now rather than let it wait for a reply
+                # that will never be usable.
+                future = self._pending.pop(err.seq, None) if err.seq is not None else None
+                if future and not future.done():
+                    future.set_exception(err)
                 continue
 
             seq = packet["seq"]
             future = self._pending.pop(seq, None)
             if future:
-                future.set_result(packet)
+                if not future.done():  # a timed-out request may already be gone
+                    future.set_result(packet)
                 continue
 
             if packet.get("opcode") == 136:
-                payload = packet.get("payload", {})
+                payload = packet.get("payload") or {}
                 future = None
 
                 if "videoId" in payload:
@@ -178,9 +288,9 @@ class MaxClient:
                 elif "fileId" in payload:
                     future = self._file_pending.pop(payload["fileId"], None)
 
-                if future:
+                if future and not future.done():
                     future.set_result(None)
-            
+
             if self._incoming_event_callback:
                 _task = asyncio.create_task(self._incoming_event_callback(self, packet))
                 self._background_tasks.add(_task)
@@ -274,8 +384,7 @@ class MaxClient:
             }
         )
 
-        if "error" in verification_response["payload"]:
-            raise Exception(verification_response["payload"]["error"])
+        _raise_on_error(verification_response)
 
         try:
             phone = verification_response["payload"]["profile"]["contact"]["phone"]
@@ -306,8 +415,7 @@ class MaxClient:
             }
         )
 
-        if "error" in login_response["payload"]:
-            raise Exception(login_response["payload"]["error"])
+        _raise_on_error(login_response)
 
         try:
             phone = login_response["payload"]["profile"]["contact"]["phone"]

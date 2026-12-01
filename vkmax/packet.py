@@ -65,8 +65,9 @@ _MAX_PAYLOAD = (1 << 24) - 1
 
 # `ratio` is attacker-or-corruption controlled and multiplies the declared
 # length, so `length * ratio` reaches 4 GB on a frame that is only claiming to
-# be well compressed. The bound is what we hand the allocator, so it is capped:
-# MAX's own payloads are chat pages, not gigabytes.
+# be well compressed. The bound is what we hand the allocator, so a frame whose
+# bound is over this cap is refused outright: MAX's own payloads are chat
+# pages, not gigabytes.
 _MAX_DECOMPRESSED = 64 * 1024 * 1024
 
 
@@ -80,7 +81,18 @@ class MaxPacket:
 
 
 class ProtocolError(Exception):
-    """A frame we cannot parse — never a reason to treat the session as dead."""
+    """A frame we cannot parse — never a reason to treat the session as dead.
+
+    When the header was readable before the body failed, `seq` and `opcode` say
+    whose reply it was, so the receiver can fail THAT request instead of
+    leaving it to wait for a reply that will never be usable.
+    """
+
+    def __init__(self, message: str, seq: Optional[int] = None,
+                 opcode: Optional[int] = None):
+        super().__init__(message)
+        self.seq = seq
+        self.opcode = opcode
 
 
 def fold_seq(seq: int) -> int:
@@ -193,16 +205,28 @@ def decode_packet(frame: bytes) -> dict[str, Any]:
     body = frame[HEADER_SIZE:HEADER_SIZE + length]
     if len(body) != length:
         raise ProtocolError(
-            f"frame declares {length} payload bytes but carries {len(body)}"
+            f"frame declares {length} payload bytes but carries {len(body)}",
+            seq=seq, opcode=opcode,
         )
 
     if ratio > 0:
-        bound = min(length * ratio, _MAX_DECOMPRESSED)
+        bound = length * ratio
+        if bound > _MAX_DECOMPRESSED:
+            # Refused before the allocator is asked for anything: the bound is
+            # the size of the output buffer lz4 allocates up front, so
+            # clamping it would still hand out _MAX_DECOMPRESSED bytes to a
+            # frame that has already told us it is bigger than that.
+            raise ProtocolError(
+                f"frame declares up to {bound} decompressed bytes "
+                f"(cap {_MAX_DECOMPRESSED})",
+                seq=seq, opcode=opcode,
+            )
         try:
             body = lz4.block.decompress(body, uncompressed_size=bound)
         except Exception as e:  # lz4 raises its own LZ4BlockError
             raise ProtocolError(
-                f"could not decompress {length} bytes with ratio {ratio}: {e}"
+                f"could not decompress {length} bytes with ratio {ratio}: {e}",
+                seq=seq, opcode=opcode,
             ) from e
 
     try:
@@ -210,6 +234,8 @@ def decode_packet(frame: bytes) -> dict[str, Any]:
             msgpack.unpackb(body, ext_hook=_ext_hook, strict_map_key=False, raw=False)
         )
     except Exception as e:
-        raise ProtocolError(f"could not decode msgpack payload: {e}") from e
+        raise ProtocolError(
+            f"could not decode msgpack payload: {e}", seq=seq, opcode=opcode
+        ) from e
 
     return packet

@@ -1,4 +1,4 @@
 aiohttp
 websockets
-msgpack
+msgpack>=1.2.3
 lz4
