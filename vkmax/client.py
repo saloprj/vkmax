@@ -200,6 +200,14 @@ class MaxClient:
             # entry must not outlive the call.
             if self._pending.get(wire_seq) is future:
                 del self._pending[wire_seq]
+            # The receive loop may have failed this future while the call was
+            # still writing (the socket died mid-write), and the call then left
+            # without awaiting it: read its exception here, or asyncio reports
+            # "Future exception was never retrieved" when it is collected.
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                future.exception()
 
     async def set_callback(self, function):
         import warnings
