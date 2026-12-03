@@ -85,3 +85,75 @@ def test_a_write_that_times_out_after_the_socket_died_leaves_no_unread_failure()
         del req, c, conn
 
     assert _run_and_collect_unretrieved(scenario) == []
+
+
+def test_a_retry_after_reconnect_answers_the_call():
+    """The retry's reply is returned; it used to be dropped (None)."""
+    async def go():
+        c = MaxClient()
+
+        class _Closed:
+            async def send(self, data):
+                raise websockets.exceptions.ConnectionClosedError(None, None)
+
+        c._connection = _Closed()
+
+        async def _reconnect():
+            pass
+        c.set_reconnect_callback(_reconnect)
+        calls = []
+        real = MaxClient.invoke_method
+
+        async def _invoke(self, opcode, payload, retries=2, timeout=5):
+            calls.append(retries)
+            if retries < 2:
+                return {"opcode": opcode, "payload": {"ok": True}}
+            return await real(self, opcode, payload, retries, timeout)
+        c.invoke_method = _invoke.__get__(c)
+        assert await c.invoke_method(64, {}) == {"opcode": 64, "payload": {"ok": True}}
+        assert calls == [2, 1]
+    asyncio.run(go())
+
+
+def test_a_keepalive_the_socket_swallowed_is_a_miss():
+    async def go():
+        c = MaxClient()
+        c._connection = object()
+
+        async def _none(*_a, **_k):
+            return None
+        c.invoke_method = _none
+        with pytest.raises(Exception):
+            await c._send_keepalive_packet()
+    asyncio.run(go())
+
+
+def test_a_retry_whose_frame_left_keeps_frame_sent_true():
+    """The retry's frame was written and its reply lost: the caller must hear
+    frame_sent=True (the message may be out), not the first attempt's False."""
+    from vkmax.client import MaxConnectionClosed
+
+    async def go():
+        c = MaxClient()
+
+        class _Conn:
+            def __init__(self):
+                self.n = 0
+
+            async def send(self, data):
+                self.n += 1
+                if self.n == 1:
+                    raise websockets.exceptions.ConnectionClosedError(None, None)
+
+        c._connection = _Conn()
+
+        async def _reconnect():
+            pass
+        c.set_reconnect_callback(_reconnect)
+        task = asyncio.create_task(c.invoke_method(64, {}, timeout=5))
+        await asyncio.sleep(0.05)  # the retry's frame is out, its reply awaited
+        c._fail_pending(('MAX closed the connection (code=1006)', 1006, None))
+        with pytest.raises(MaxConnectionClosed) as exc:
+            await task
+        assert exc.value.frame_sent is True
+    asyncio.run(go())

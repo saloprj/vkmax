@@ -177,8 +177,20 @@ class MaxClient:
                     await self._reconnect_callback()
                     if retries > 0:
                         _logger.info('retrying invoke_method after reconnect')
-                        await self.invoke_method(opcode, payload, retries - 1, timeout)
-                return
+                        # The retry's reply is the answer to this call; it
+                        # was dropped before, and a retry that worked read as
+                        # a dead socket (None) to the caller.
+                        try:
+                            return await self.invoke_method(opcode, payload, retries - 1, timeout)
+                        except Exception as retry_err:
+                            # The retry set frame_sent for ITS frame; the
+                            # handler below must not overwrite it with this
+                            # attempt's (False: this frame never left).
+                            retry_err._vkmax_frame_sent_final = True
+                            raise
+                # No retry: None, which callers read as "the socket is dead"
+                # (a documented answer they handle; not turned into a raise).
+                return None
 
             frame_sent = True
             remaining = None if deadline is None else max(0.0, deadline - loop.time())
@@ -193,7 +205,8 @@ class MaxClient:
             )
             return response
         except Exception as err:
-            err.frame_sent = frame_sent
+            if not getattr(err, '_vkmax_frame_sent_final', False):
+                err.frame_sent = frame_sent
             raise
         finally:
             # Whatever happened (encode error, timeout, cancellation), this
@@ -338,10 +351,15 @@ class MaxClient:
 
     @ensure_connected
     async def _send_keepalive_packet(self):
-        await self.invoke_method(
+        response = await self.invoke_method(
             opcode=1,
             payload={"interactive": False}
         )
+        if response is None:
+            # invoke_method answers None when the socket died under the
+            # write: that is a miss, not a ping that went through.
+            raise MaxConnectionClosed('keepalive could not be written: the socket is closed',
+                                      frame_sent=False)
 
     @ensure_connected
     async def _keepalive_loop(self):
