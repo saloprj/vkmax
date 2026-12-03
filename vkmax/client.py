@@ -180,7 +180,14 @@ class MaxClient:
                         # The retry's reply is the answer to this call; it
                         # was dropped before, and a retry that worked read as
                         # a dead socket (None) to the caller.
-                        return await self.invoke_method(opcode, payload, retries - 1, timeout)
+                        try:
+                            return await self.invoke_method(opcode, payload, retries - 1, timeout)
+                        except Exception as retry_err:
+                            # The retry set frame_sent for ITS frame; the
+                            # handler below must not overwrite it with this
+                            # attempt's (False: this frame never left).
+                            retry_err._vkmax_frame_sent_final = True
+                            raise
                 # No retry: None, which callers read as "the socket is dead"
                 # (a documented answer they handle; not turned into a raise).
                 return None
@@ -198,7 +205,8 @@ class MaxClient:
             )
             return response
         except Exception as err:
-            err.frame_sent = frame_sent
+            if not getattr(err, '_vkmax_frame_sent_final', False):
+                err.frame_sent = frame_sent
             raise
         finally:
             # Whatever happened (encode error, timeout, cancellation), this
